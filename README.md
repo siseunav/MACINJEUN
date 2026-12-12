@@ -1,0 +1,8 @@
+========== FINAL RESULT ==========
+HEADER READ      : True
+FILE READ STATUS : True
+MP4 STRUCTURE    : False
+TOTAL BOXES      : 0
+BOX ERROR        : True
+MAC STATUS       : NO EMBEDDED MAC
+THREAT RECORDS   : NOT CHECKED
