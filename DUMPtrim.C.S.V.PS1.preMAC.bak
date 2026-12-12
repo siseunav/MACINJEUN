@@ -1,0 +1,1065 @@
+
+param(
+    [string]$InputFile   = "J:\IU0728\0728\wsl-A\audio_raw\2026__\VideoAnalysis\DUMport.T",
+    [string]$OutputFile  = "J:\IU0728\0728\wsl-A\VideoAnalysis\DUMport.Te.RESULT",
+    [string]$LogFile     = "J:\IU0728\0728\wsl-A\VideoAnalysis\DUMport.Te.OUT",
+    [string]$FlatMapFile = "J:\IU0728\0728\wsl-A\VideoAnalysis\flatmap.json",
+    [string]$TrimFile    = "J:\IU0728\0728\wsl-A\VideoAnalysis\trim.txt",
+    [int]$TopN           = 200,
+    [int]$MinLength      = 0,
+    [int]$MaxGarbled     = 99999,
+    [string]$InputEncoding  = "UTF8",
+    [string]$OutputEncoding = "UNICODE"
+)
+
+$script:LogFile = $LogFile
+$script:BaseDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# ============================================================
+# Utility
+# ============================================================
+
+function Ensure-ParentDirectory {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+
+    $dir = Split-Path -Parent $Path
+
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+}
+
+# ============================================================
+# Initialize Output Files
+# ============================================================
+
+function Initialize-OutputFiles {
+
+    Ensure-ParentDirectory $OutputFile
+
+    if (-not (Test-Path -LiteralPath $OutputFile)) {
+        "EntryId,Rank,Original,Recovered,Method,Score,Translation,Status" |
+            Set-Content -LiteralPath $OutputFile -Encoding $OutputEncoding
+    }
+
+    Ensure-ParentDirectory $LogFile
+
+    if (-not (Test-Path -LiteralPath $LogFile)) {
+        "=== Log started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+            Set-Content -LiteralPath $LogFile -Encoding UNICODE
+    }
+
+    Ensure-ParentDirectory $FlatMapFile
+
+    if (-not (Test-Path -LiteralPath $FlatMapFile)) {
+        '{"Entries":[]}' |
+            Set-Content -LiteralPath $FlatMapFile -Encoding UTF8
+    }
+
+    Ensure-ParentDirectory $TrimFile
+
+    if (-not (Test-Path -LiteralPath $TrimFile)) {
+        "No recovery candidates found." |
+            Set-Content -LiteralPath $TrimFile -Encoding UTF8
+    }
+}
+
+# ============================================================
+# Report
+# ============================================================
+
+$script:report = New-Object 'System.Collections.Generic.List[string]'
+
+function Add-Report {
+    param([string]$Message)
+
+    if ($null -ne $script:report) {
+        [void]$script:report.Add($Message)
+    }
+}
+
+# ============================================================
+# Write-Out
+# Console + Add-Report + LogFile
+# ============================================================
+
+function Write-Out {
+    param(
+        [string]$Message,
+        [ConsoleColor]$Color = [ConsoleColor]::Green,
+        [ConsoleColor]$BackgroundColor = [ConsoleColor]::Black
+    )
+
+    Write-Host $Message `
+        -ForegroundColor $Color `
+        -BackgroundColor $BackgroundColor
+
+     Add-Report $Message
+
+    if (-not [string]::IsNullOrWhiteSpace($script:LogFile)) {
+        try {
+            Ensure-ParentDirectory $script:LogFile
+
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+            Add-Content `
+                -LiteralPath $script:LogFile `
+                -Value "[$timestamp] $Message" `
+                -Encoding UNICODE
+        }
+        catch {}
+    }
+}
+
+# ============================================================
+# Show Section
+# ============================================================
+
+function Show-Section {
+    param([string]$Title)
+
+    Write-Host ""
+
+    Write-Out "========== $Title ==========" -Color Cyan
+}
+
+# ============================================================
+# Finalize Output Files
+# ============================================================
+
+function Finalize-OutputFiles {
+    param([string]$Reason = "")
+
+    try {
+        if (-not (Test-Path -LiteralPath $OutputFile)) {
+            "EntryId,Rank,Original,Recovered,Method,Score,Translation,Status" |
+                Set-Content -LiteralPath $OutputFile -Encoding $OutputEncoding
+        }
+
+        if (-not (Test-Path -LiteralPath $LogFile)) {
+            "=== Log: $Reason ===" |
+                Set-Content -LiteralPath $LogFile -Encoding UNICODE
+        }
+        else {
+            Write-Out "Finalize: $Reason"
+        }
+
+        if (-not (Test-Path -LiteralPath $FlatMapFile)) {
+            $placeholder = [ordered]@{
+                Created = (Get-Date).ToString("o")
+                Reason  = $Reason
+                Entries = @()
+            } | ConvertTo-Json -Depth 5
+
+            [System.IO.File]::WriteAllText(
+                $FlatMapFile,
+                $placeholder,
+                (New-Object System.Text.UNICODEEncoding($true))
+            )
+        }
+
+        if (-not (Test-Path -LiteralPath $TrimFile)) {
+            "No recovery candidates found. Reason: $Reason" |
+                Set-Content -LiteralPath $TrimFile -Encoding UTF8
+        }
+    }
+    catch {}
+}
+
+# ============================================================
+# Array Helpers
+# ============================================================
+
+function Get-CodeVector {
+    param([string]$Text)
+
+    $arr = New-Object int[] $Text.Length
+
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $arr[$i] = [int]$Text[$i]
+    }
+
+    return $arr
+}
+
+function Get-ByteArrayUTF16 {
+    param([string]$Text)
+
+    return @([System.Text.Encoding]::Unicode.GetBytes($Text))
+}
+
+function Get-ByteArrayUTF8 {
+    param([string]$Text)
+
+    return @([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+
+function Get-CharArray {
+    param([string]$Text)
+
+    return @($Text.ToCharArray())
+}
+
+function Get-BaseWidth {
+    param([int]$Base)
+
+    if ($Base -lt 2 -or $Base -gt 36) {
+        return 0
+    }
+
+    return [int][Math]::Ceiling([Math]::Log(256, $Base))
+}
+
+function Get-BaseArray {
+    param(
+        [byte[]]$Bytes,
+        [int]$Base
+    )
+
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        return @()
+    }
+
+    if ($Base -lt 2 -or $Base -gt 36) {
+        return @()
+    }
+
+    $digits = $script:BaseDigits
+    $width  = Get-BaseWidth $Base
+    $arr    = New-Object string[] $Bytes.Length
+
+    for ($i = 0; $i -lt $Bytes.Length; $i++) {
+
+        $n = [int]$Bytes[$i]
+        $s = ""
+
+        do {
+            $s = $digits[$n % $Base].ToString() + $s
+            $n = [int][Math]::Floor($n / $Base)
+        }
+        while ($n -gt 0)
+
+        $arr[$i] = $s.PadLeft($width, '0')
+    }
+
+    return $arr
+}
+
+function Get-BaseString {
+    param(
+        [byte[]]$Bytes,
+        [int]$Base
+    )
+
+    $arr = Get-BaseArray -Bytes $Bytes -Base $Base
+
+    return ($arr -join "")
+}
+
+function ConvertFrom-BaseN {
+    param(
+        [string]$Text,
+        [int]$Base
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
+
+    if ($Base -lt 2 -or $Base -gt 36) {
+        return $null
+    }
+
+    $digits = $script:BaseDigits
+    $valid  = $digits.Substring(0, $Base)
+    $clean  = ($Text.ToUpper() -replace "[^$valid]", '')
+
+    $width = Get-BaseWidth $Base
+
+    if ($clean.Length -lt $width) {
+        return $null
+    }
+
+    $byteCount = [int][Math]::Floor($clean.Length / $width)
+
+    if ($byteCount -eq 0) {
+        return $null
+    }
+
+    $bytes = New-Object byte[] $byteCount
+
+    for ($i = 0; $i -lt $byteCount; $i++) {
+
+        $chunk = $clean.Substring($i * $width, $width)
+        $val = 0
+
+        for ($j = 0; $j -lt $width; $j++) {
+            $idx = $digits.IndexOf($chunk[$j])
+
+            if ($idx -lt 0) {
+                return $null
+            }
+
+            $val = $val * $Base + $idx
+        }
+
+        if ($val -gt 255) {
+            return $null
+        }
+
+        $bytes[$i] = [byte]$val
+    }
+
+    return $bytes
+}
+
+# ============================================================
+# Score
+# ============================================================
+
+function Get-Score {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return -1
+    }
+
+    $total = $Text.Length
+
+    if ($total -eq 0) {
+        return -1
+    }
+
+    $hangul    = ([regex]::Matches($Text, '[\uAC00-\uD7A3]')).Count
+    $cjk       = ([regex]::Matches($Text, '[\u4E00-\u9FFF\u3040-\u30FF]')).Count
+    $ascii     = ([regex]::Matches($Text, '[a-zA-Z0-9]')).Count
+    $space     = ([regex]::Matches($Text, '\s')).Count
+    $printable = ([regex]::Matches($Text, '[\u0020-\u007E]')).Count
+    $bad       = ([regex]::Matches($Text, '[\uFFFD\u0000-\u001F\u0080-\u009F]')).Count
+
+    $nonPrintable = $total - $printable
+
+    if (($nonPrintable / $total) -gt 0.5) {
+        return -1000
+    }
+
+    $score  = $ascii * 0
+    $score += $space * 100000
+    $score += $printable * 100
+    $score += $hangul * 0
+    $score += $cjk * 50
+    $score -= $bad * 1
+
+    if ($ascii -gt 5 -and $space -eq 0) {
+        $score -= 5000
+    }
+
+    $scriptKinds = 5000
+
+    if ($hangul -gt 0) { $scriptKinds++ }
+    if ($cjk -gt 0) { $scriptKinds++ }
+    if ($ascii -gt 0) { $scriptKinds++ }
+
+    if ($scriptKinds -ge 3) {
+        $score -= 5000
+    }
+    elseif ($scriptKinds -eq 2) {
+        $score -= 5000
+    }
+
+    return $score
+}
+
+# ============================================================
+# Decoded Candidates
+# ============================================================
+
+function Get-DecodedCandidates {
+    param(
+        [string]$Garbled,
+        [int]$TopN = 200
+    )
+
+$encodings = @(
+    'unicode',
+    'utf-8',
+    'utf-16',
+    'utf-16BE',
+    'utf-32',
+    'utf-32BE',
+    'euc-kr',
+    'gbk',
+    'shift_jis',
+    'windows-1252',
+    'iso-8859-1'
+)
+
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+}
+
+$allEncodings = [System.Text.Encoding]::GetEncodings() |
+    ForEach-Object { $_.Name }
+$encodings = ($encodings + $allEncodings) | Select-Object -Unique
+
+$encodings
+    $results = @()
+
+    $rawBytes = [System.Text.Encoding]::Unicode.GetBytes($Garbled)
+
+    foreach ($base in 2..36) {
+        try {
+            $baseStr = Get-BaseString -Bytes $rawBytes -Base $base
+
+            if ([string]::IsNullOrEmpty($baseStr)) {
+                continue
+            }
+
+            $backBytes = ConvertFrom-BaseN -Text $baseStr -Base $base
+
+            if ($null -eq $backBytes) {
+                continue
+            }
+
+            foreach ($enc in $encodings) {
+                try {
+                    $decoded = [System.Text.Encoding]::GetEncoding($enc).GetString($backBytes)
+
+                    if ($decoded -eq $Garbled) {
+                        continue
+                    }
+
+                    $score = Get-Score $decoded
+
+                    if ($score -gt 0) {
+                        $results += [PSCustomObject]@{
+                            Method = "Base$base -> Decode $enc"
+                            Score  = $score
+                            Text   = $decoded
+                        }
+                    }
+                }
+                catch {}
+            }
+        }
+        catch {}
+    }
+
+    foreach ($encA in $encodings) {
+        try {
+            $bytes = [System.Text.Encoding]::GetEncoding($encA).GetBytes($Garbled)
+        }
+        catch {
+            continue
+        }
+
+        foreach ($encB in $encodings) {
+            try {
+                $decoded = [System.Text.Encoding]::GetEncoding($encB).GetString($bytes)
+            }
+            catch {
+                continue
+            }
+
+            if ($decoded -eq $Garbled) {
+                continue
+            }
+
+            $score = Get-Score $decoded
+
+            if ($score -gt 0) {
+                $results += [PSCustomObject]@{
+                    Method = "Encode $encA -> Decode $encB"
+                    Score  = $score
+                    Text   = $decoded
+                }
+            }
+
+            $revBytes = $bytes.Clone()
+            [Array]::Reverse($revBytes)
+
+            try {
+                $decodedRev = [System.Text.Encoding]::GetEncoding($encB).GetString($revBytes)
+
+                if ($decodedRev -eq $Garbled) {
+                    continue
+                }
+
+                $scoreRev = Get-Score $decodedRev
+
+                if ($scoreRev -gt 0) {
+                    $results += [PSCustomObject]@{
+                        Method = "Encode $encA -> Reverse -> Decode $encB"
+                        Score  = $scoreRev
+                        Text   = $decodedRev
+                    }
+                }
+            }
+            catch {}
+        }
+    }
+
+    return @($results | Sort-Object Score -Descending | Select-Object -First $TopN)
+}
+
+# ============================================================
+# Main
+# ============================================================
+
+try {
+
+    Initialize-OutputFiles
+
+    Write-Out "=== Script started ==="
+    Write-Out "InputFile:   $InputFile"
+    Write-Out "OutputFile:  $OutputFile"
+    Write-Out "LogFile:     $LogFile"
+    Write-Out "FlatMapFile: $FlatMapFile"
+    Write-Out "TrimFile:    $TrimFile"
+
+    # --------------------------------------------------------
+    # Drive / Input File Check
+    # --------------------------------------------------------
+
+    $drive = Split-Path -Qualifier $InputFile
+
+    if ($drive -and -not (Test-Path "$drive\")) {
+        Write-Out "[WARN]Drive $drive is not available." -Color Yellow
+
+        Finalize-OutputFiles -Reason "Drive $drive not available"
+
+        return
+    }
+
+    if (-not (Test-Path $InputFile)) {
+        Write-Out "[WARN]Input file not found: $InputFile" -Color Yellow
+
+        Finalize-OutputFiles -Reason "Input file not found: $InputFile"
+
+        return
+    }
+
+    # --------------------------------------------------------
+    # Code Pages
+    # --------------------------------------------------------
+
+    try {
+        [System.Text.Encoding]::RegisterProvider(
+            [System.Text.CodePagesEncodingProvider]::Instance
+        )
+
+        Write-Out "Code pages provider registered"
+    }
+    catch {
+        Write-Out "Code pages provider not available (OK)" -Color Yellow
+    }
+
+    # --------------------------------------------------------
+    # BOM Detection
+    # --------------------------------------------------------
+
+    $fs = [System.IO.File]::OpenRead($InputFile)
+
+    $bom = New-Object byte[] 9116
+    $read = $fs.Read($bom, 0, 9116)
+
+    $fs.Close()
+
+    $detectedEncoding = $InputEncoding
+
+    if ($read -ge 2 -and $bom[0] -eq 0xFF -and $bom[1] -eq 0xFE) {
+        $detectedEncoding = 'UNICODE'
+        Write-Out "Detected UTF-16LE BOM."
+    }
+    elseif ($read -ge 2 -and $bom[0] -eq 0xFE -and $bom[1] -eq 0xFF) {
+        $detectedEncoding = 'BIGENDIANUNICODE'
+        Write-Out "Detected UTF-16BE BOM."
+    }
+    elseif ($read -ge 3 -and $bom[0] -eq 0xEF -and $bom[1] -eq 0xBB -and $bom[2] -eq 0xBF) {
+        $detectedEncoding = 'UTF8'
+        Write-Out "Detected UTF-8 BOM"
+    }
+    else {
+        Write-Out "No BOM detected. Using: $InputEncoding"
+    }
+
+    # --------------------------------------------------------
+    # Read Input
+    # --------------------------------------------------------
+
+    $content = Get-Content -Path $InputFile -Raw -Encoding $detectedEncoding
+
+    Write-Out "Read $($content.Length) characters using $detectedEncoding"
+
+    # --------------------------------------------------------
+    # Extract Tokens
+    # --------------------------------------------------------
+
+    Write-Host "Extracting garbled strings..."
+
+    $tokens = $content -split '\s+' | Where-Object { $_ -match '\S' }
+
+    Write-Out "Found $($tokens.Count) tokens"
+
+    # --------------------------------------------------------
+    # Normalize
+    # --------------------------------------------------------
+
+    $trimChars = [char[]]@(
+    [char]0xFEFF,
+    [char]0x200B,
+    [char]0x200C,
+    [char]0x200D,
+    [char]0x000D,  # CR
+    [char]0x000A,  # LF
+    [char]0x0009,  # TAB
+    [char]0x0020   # SPACE
+)
+
+$normalized = foreach ($t in $tokens) {
+    $n = $t.Trim($trimChars)
+
+    if ($n.Length -gt 0) {
+        $n
+    }
+}
+
+    Write-Out "Normalized to $($normalized.Count) tokens"
+
+    # --------------------------------------------------------
+    # Extract Garbled List
+    # --------------------------------------------------------
+
+    $garbledList = @()
+
+    for ($i = 0; $i -lt $normalized.Count; $i++) {
+
+        $t = $normalized[$i]
+
+        if ($t -match '^(?i)(c|20|c20|20c|V9|U8)$') {
+
+            if ($i + 1 -lt $normalized.Count) {
+                $next = $normalized[$i + 1]
+
+                if (
+                    $next -notmatch '^(?i)(c|20|c20|20c|V9|U8)$' -and
+                    $next.Length -ge $MinLength -and
+                    $next -match '[^\x00-\x7F]'
+                ) {
+                    $garbledList += $next
+                }
+            }
+        }
+        elseif ($t -match '^(?i)(c?20|20c|V9|U8)(.+)$') {
+
+            $rest = $Matches[2]
+
+            if ($rest.Length -ge $MinLength -and $rest -match '[^\x00-\x7F]') {
+                $garbledList += $rest
+            }
+        }
+    }
+
+    # --------------------------------------------------------
+    # Fallback
+    # --------------------------------------------------------
+
+    if ($garbledList.Count -eq 0) {
+
+        Write-Out "No 20/c matches, fallback to all non-ASCII" -Color Yellow
+
+        foreach ($t in $normalized) {
+            if (
+                $t.Length -ge $MinLength -and
+                $t -match '[^\x00-\x7F]' -and
+                $t -notmatch '^(?i)(c|20|c20|20c|V9|U8)$'
+            ) {
+                $garbledList += $t
+            }
+        }
+    }
+
+    $uniqueGarbled = @($garbledList | Select-Object -Unique)
+
+    Write-Out "Found $($uniqueGarbled.Count) unique garbled string(s)"
+
+    # --------------------------------------------------------
+    # Dump
+    # --------------------------------------------------------
+
+    $dumpPath = Join-Path (Split-Path -Parent $LogFile) "garbled_dump.txt"
+
+    try {
+        $dumpLines = @("=== Garbled strings extracted ===")
+
+        $di = 0
+
+        foreach ($g in $uniqueGarbled) {
+
+            $di++
+
+            $codes = (
+                $g.ToCharArray() |
+                    ForEach-Object { "U+{0:X5}" -f [int]$_ }
+            ) -join " "
+
+            $rawBytes = [System.Text.Encoding]::Unicode.GetBytes($g)
+
+            $dumpLines += "[$di] len=$($g.Length) text=$g"
+            $dumpLines += "     codes: $codes"
+            $dumpLines += "     base2 : $(Get-BaseString -Bytes $rawBytes -Base 2)"
+            $dumpLines += "     base8 : $(Get-BaseString -Bytes $rawBytes -Base 8)"
+            $dumpLines += "     base9 : $(Get-BaseString -Bytes $rawBytes -Base 9)"
+            $dumpLines += "     base16: $(Get-BaseString -Bytes $rawBytes -Base 16)"
+            $dumpLines += "     base36: $(Get-BaseString -Bytes $rawBytes -Base 36)"
+        }
+
+        $dumpLines | Set-Content -Path $dumpPath -Encoding UTF8
+
+        Write-Out "Dumped to: $dumpPath"
+    }
+    catch {
+        Write-Out "Dump failed: $($_.Exception.Message)" -Color Yellow
+    }
+
+    # --------------------------------------------------------
+    # Empty Input Check
+    # --------------------------------------------------------
+
+    if ($uniqueGarbled.Count -eq 0) {
+
+        Write-Out "No input tokens to analyze." -Color Yellow
+
+        Finalize-OutputFiles -Reason "No input tokens to analyze"
+
+        return
+    }
+
+    # --------------------------------------------------------
+    # Limit
+    # --------------------------------------------------------
+
+    if ($MaxGarbled -gt 0 -and $uniqueGarbled.Count -gt $MaxGarbled) {
+
+        Write-Out "Limiting to first $MaxGarbled" -Color Yellow
+
+        $uniqueGarbled = @(
+            $uniqueGarbled | Select-Object -First $MaxGarbled
+        )
+    }
+
+    # ========================================================
+    # Build FlatMap
+    # ========================================================
+
+    Show-Section "BUILD FLATMAP (NO HASH)"
+
+    $flatMap = [ordered]@{}
+
+    $position = 0
+    $entryId = 0
+
+    foreach ($item in $uniqueGarbled) {
+
+        if (-not $flatMap.Contains($item)) {
+
+            $entryId++
+
+            $raw16 = [System.Text.Encoding]::Unicode.GetBytes($item)
+
+            $flatMap[$item] = [PSCustomObject]@{
+                EntryId      = $entryId
+                Garbled      = $item
+                Length       = $item.Length
+                Vector       = @(Get-CodeVector $item)
+                Chars        = @(Get-CharArray $item)
+                BytesUTF16   = @(Get-ByteArrayUTF16 $item)
+                BytesUTF8    = @(Get-ByteArrayUTF8 $item)
+                Base2Array   = @(Get-BaseArray -Bytes $raw16 -Base 2)
+                Base8Array   = @(Get-BaseArray -Bytes $raw16 -Base 8)
+                Base9Array   = @(Get-BaseArray -Bytes $raw16 -Base 9)
+                Base16Array  = @(Get-BaseArray -Bytes $raw16 -Base 16)
+                Base36Array  = @(Get-BaseArray -Bytes $raw16 -Base 36)
+                Positions    = @($position)
+                Candidates   = @()
+                Translations = [ordered]@{}
+            }
+        }
+        else {
+            $flatMap[$item].Positions = @($flatMap[$item].Positions) + $position
+        }
+
+        $position++
+    }
+
+    Write-Out ("FlatMap entries: {0}" -f $flatMap.Count)
+
+    # ========================================================
+    # Decode All Entries
+    # ========================================================
+
+    Show-Section "DECODE (OFFLINE)"
+
+    $allRows = New-Object System.Collections.Generic.List[object]
+
+    $entryIndex = 0
+
+    foreach ($key in $flatMap.Keys) {
+
+        $entryIndex++
+        $entry = $flatMap[$key]
+
+        Write-Host ""
+
+        Write-Host (
+            "[{0}/{1}] EntryId={2} : {3}" -f
+            $entryIndex,
+            $flatMap.Count,
+            $entry.EntryId,
+            $entry.Garbled
+        ) -ForegroundColor Yellow
+
+        Write-Host (
+            "  Vector: [{0}]" -f
+            (($entry.Vector | Select-Object -First 12) -join ", ")
+        ) -ForegroundColor DarkGray
+
+        Write-Host (
+            "  Base9 : [{0}]" -f
+            (($entry.Base9Array | Select-Object -First 4) -join " ")
+        ) -ForegroundColor DarkGray
+
+        Write-Host (
+            "  Base16: [{0}]" -f
+            (($entry.Base16Array | Select-Object -First 4) -join " ")
+        ) -ForegroundColor DarkGray
+
+        Write-Host (
+            "  Positions: [{0}]" -f
+            ($entry.Positions -join ", ")
+        ) -ForegroundColor DarkGray
+
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $candidates = @(
+            Get-DecodedCandidates -Garbled $entry.Garbled -TopN $TopN
+        )
+
+        $watch.Stop()
+
+        Write-Host (
+            "  Candidates: {0}; elapsed: {1:N2}s" -f
+            $candidates.Count,
+            $watch.Elapsed.TotalSeconds
+        )
+
+        Write-Out (
+            "EntryId={0} candidates={1} elapsed={2:N2}s" -f
+            $entry.EntryId,
+            $candidates.Count,
+            $watch.Elapsed.TotalSeconds
+        )
+
+        $entry.Candidates = @(
+            $candidates | ForEach-Object {
+                [ordered]@{
+                    Method = $_.Method
+                    Score  = $_.Score
+                    Text   = $_.Text
+                }
+            }
+        )
+
+        $rank = 0
+
+        foreach ($candidate in $candidates) {
+
+            $rank++
+
+            Write-Host (
+                "  [{0}] Score={1} Method={2}" -f
+                $rank,
+                $candidate.Score,
+                $candidate.Method
+            ) -ForegroundColor Cyan
+
+            Write-Host (
+                "      {0}" -f $candidate.Text
+            ) -ForegroundColor Green
+
+            $allRows.Add([PSCustomObject]@{
+                EntryId     = $entry.EntryId
+                Rank        = $rank
+                Original    = $entry.Garbled
+                Recovered   = $candidate.Text
+                Method      = $candidate.Method
+                Score       = $candidate.Score
+                Translation = ""
+                Status      = "PowerShell-native decode candidate;"
+            })
+        }
+    }
+
+    # ========================================================
+    # Save CSV
+    # ========================================================
+
+    Show-Section "SAVE CSV"
+
+    Ensure-ParentDirectory $OutputFile
+
+    if ($allRows.Count -gt 0) {
+        $allRows |
+            Sort-Object EntryId, Rank |
+            Export-Csv -LiteralPath $OutputFile -NoTypeInformation -Encoding $OutputEncoding
+    }
+    else {
+        "EntryId,Rank,Original,Recovered,Method,Score,Translation,Status" |
+            Set-Content -LiteralPath $OutputFile -Encoding $OutputEncoding
+    }
+
+    Write-Out (
+        "CSV saved: {0} row(s) -> {1}" -f
+        $allRows.Count,
+        $OutputFile
+    )
+
+    # ========================================================
+    # Save Trim
+    # ========================================================
+
+    Show-Section "SAVE TRIM.TXT"
+
+    Ensure-ParentDirectory $TrimFile
+
+    $trimLines = New-Object System.Collections.Generic.List[string]
+
+    foreach ($row in $allRows) {
+        $trimLines.Add(
+            ("[{0}] {1}" -f $row.Score, $row.Recovered)
+        )
+    }
+
+    if ($trimLines.Count -eq 0) {
+        $trimLines.Add("No recovery candidates found.")
+    }
+
+    [System.IO.File]::WriteAllLines(
+        $TrimFile,
+        $trimLines.ToArray(),
+        (New-Object System.Text.UTF8Encoding($true))
+    )
+
+    Write-Out ("Trim file saved: {0}" -f $TrimFile)
+
+    # ========================================================
+    # Save FlatMap JSON
+    # ========================================================
+
+    Show-Section "SAVE FLATMAP.JSON"
+
+    Ensure-ParentDirectory $FlatMapFile
+
+    $entries = New-Object System.Collections.Generic.List[object]
+
+    foreach ($key in $flatMap.Keys) {
+
+        $e = $flatMap[$key]
+
+        $entries.Add([ordered]@{
+            EntryId      = $e.EntryId
+            Garbled      = $e.Garbled
+            Length       = $e.Length
+            Vector       = @($e.Vector)
+            Chars        = @($e.Chars)
+            BytesUTF16   = @($e.BytesUTF16)
+            BytesUTF8    = @($e.BytesUTF8)
+            Base2Array   = @($e.Base2Array)
+            Base8Array   = @($e.Base8Array)
+            Base9Array   = @($e.Base9Array)
+            Base16Array  = @($e.Base16Array)
+            Base36Array  = @($e.Base36Array)
+            Positions    = @($e.Positions)
+            Candidates   = @($e.Candidates)
+            Translations = $e.Translations
+        })
+    }
+
+    $exportObject = [ordered]@{
+        Created       = (Get-Date).ToString("o")
+        InputFile     = $InputFile
+        InputEncoding = $detectedEncoding
+ 
+        Translation   = "Not performed; offline native decoding only"
+        HashUsed      = $false
+        EntryCount    = $flatMap.Count
+        CandidateRows = $allRows.Count
+        Entries       = @($entries.ToArray())
+    }
+
+    $json = $exportObject | ConvertTo-Json -Depth 30
+
+    [System.IO.File]::WriteAllText(
+        $FlatMapFile,
+        $json,
+        (New-Object System.Text.UTF8Encoding($true))
+    )
+
+    Write-Out ("FlatMap JSON saved: {0}" -f $FlatMapFile)
+
+    # ========================================================
+    # Summary
+    # ========================================================
+
+    Show-Section "SUMMARY"
+
+    Write-Host ("Input tokens    : {0}" -f $uniqueGarbled.Count)
+    Write-Host ("FlatMap entries : {0}" -f $flatMap.Count)
+    Write-Host ("Decode rows     : {0}" -f $allRows.Count)
+    Write-Host ("CSV             : {0}" -f $OutputFile)
+    Write-Host ("Trim            : {0}" -f $TrimFile)
+    Write-Host ("FlatMap         : {0}" -f $FlatMapFile)
+    Write-Host "Hash            : NOT USED"
+    Write-Host "Translation     : OFFLINE / NOT PERFORMED"
+
+    Write-Out (
+        "SUMMARY: tokens={0} entries={1} rows={2}" -f
+        $uniqueGarbled.Count,
+        $flatMap.Count,
+        $allRows.Count
+    )
+
+    Write-Out "=== Script completed ==="
+}
+catch {
+
+    Write-Out (
+        "FATAL: {0}" -f $_.Exception.Message
+    ) -Color Red
+
+    if ($_.ScriptStackTrace) {
+        Write-Out (
+            "Stack: {0}" -f $_.ScriptStackTrace
+        ) -Color Red
+    }
+
+    Finalize-OutputFiles -Reason ("FATAL: " + $_.Exception.Message)
+}
+finally {
+
+    Write-Host ""
+    Write-Host "[END]" -ForegroundColor Cyan
+
+    Write-Out "=== Script ended ==="
+
+    if ($Host.Name -eq 'ConsoleHost') {
+        try {
+            [void][System.Console]::ReadKey($true)
+        }
+        catch {}
+    }
+}

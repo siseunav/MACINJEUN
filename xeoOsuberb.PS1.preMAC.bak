@@ -1,0 +1,975 @@
+$ErrorActionPreference = "Continue"
+# ============================================================
+# RETRY HELPER
+# ============================================================
+function Invoke-WithRetry {
+    param(
+        [scriptblock]$Action,
+        [string]$Name,
+        [int]$MaxAttempts = 5,
+        [int]$DelayMs = 300
+    )
+    $attempt = 0
+    while ($attempt -lt $MaxAttempts) {
+        $attempt++
+        try {
+            & $Action
+            return $true
+        }
+        catch {
+            $msg = "[$Name] Attempt $attempt/$MaxAttempts failed: $($_.Exception.Message)"
+            Write-Host $msg -ForegroundColor Yellow
+            Add-Report $msg
+            if ($attempt -lt $MaxAttempts) {
+                Start-Sleep -Milliseconds $DelayMs
+            }
+        }
+    }
+    $final = "[$Name] GAVE UP after $MaxAttempts attempts"
+    Write-Host $final -ForegroundColor Red
+    Add-Report $final
+    return $false
+}
+# ------------------------------------------------------------
+# 0. CONSOLE ENCODING
+# ------------------------------------------------------------
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+} catch {}
+
+# ------------------------------------------------------------
+# 1. OUTPUT HELPERS
+# ------------------------------------------------------------
+$script:report = New-Object 'System.Collections.Generic.List[string]'
+
+function Add-Report {
+    param([string]$Message)
+    if ($null -ne $script:report) {
+        [void]$script:report.Add($Message)
+    }
+}
+
+function Write-Clear {
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$Message,
+        [ConsoleColor]$Color = [ConsoleColor]::Green,
+        [ConsoleColor]$BackgroundColor = [ConsoleColor]::Black
+    )
+    try {
+        Write-Host $Message -ForegroundColor $Color -BackgroundColor $BackgroundColor
+    } catch {
+        Write-Host $Message
+    }
+    Add-Report $Message
+}
+
+function Show-Section {
+    param([string]$Title)
+    Write-Host ""
+    Write-Host ("========== {0} ==========" -f $Title) -ForegroundColor Cyan
+    Add-Report ("========== {0} ==========" -f $Title)
+}
+
+function ConvertTo-BigEndianUInt32 {
+    param([UInt32]$Value)
+    return [byte[]]@(
+        (($Value -shr 24) -band 0xFF),
+        (($Value -shr 16) -band 0xFF),
+        (($Value -shr 8)  -band 0xFF),
+        ($Value -band 0xFF)
+    )
+}
+
+# ------------------------------------------------------------
+# 2. MACTripleDES OVER A PARTIAL FILE
+# ------------------------------------------------------------
+function Get-FileMacTripleDES {
+    param(
+        [Parameter(Mandatory = $true)][string]$LiteralPath,
+        [Parameter(Mandatory = $true)][byte[]]$Key,
+        [Parameter(Mandatory = $true)][Int64]$Length
+    )
+
+    $algorithm   = $null
+    $inputStream = $null
+    $bufferLocal = New-Object byte[] (1MB)
+
+    try {
+        $algorithm = New-Object System.Security.Cryptography.MACTripleDES
+        $algorithm.Key = $Key
+
+        $inputStream = [System.IO.File]::Open(
+            $LiteralPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read
+        )
+
+        if ($Length -lt 0 -or $Length -gt $inputStream.Length) {
+            throw "Invalid MAC input length: $Length"
+        }
+
+        [Int64]$remainingLocal = $Length
+
+        while ($remainingLocal -gt 0) {
+            $requestLocal = [int][Math]::Min([Int64]$bufferLocal.Length, $remainingLocal)
+            $readLocal    = $inputStream.Read($bufferLocal, 0, $requestLocal)
+
+            if ($readLocal -le 0) {
+                throw "Unexpected end of file while calculating MAC."
+            }
+
+            [void]$algorithm.TransformBlock($bufferLocal, 0, $readLocal, $bufferLocal, 0)
+            $remainingLocal -= $readLocal
+        }
+
+        [byte[]]$emptyBytes = New-Object byte[] 0
+        [void]$algorithm.TransformFinalBlock($emptyBytes, 0, 0)
+
+        return [BitConverter]::ToString($algorithm.Hash).Replace("-", "")
+    }
+    finally {
+        if ($null -ne $inputStream) { $inputStream.Dispose() }
+        if ($null -ne $algorithm)   { $algorithm.Dispose() }
+    }
+}
+
+# ------------------------------------------------------------
+# 3. EMBEDDED MP4 UUID BOX (MAC TRAILER)
+# ------------------------------------------------------------
+# Layout (49 bytes total):
+#   4  bytes  size (big-endian, = 49)
+#   4  bytes  "uuid"
+#  16  bytes  user type (GUID)
+#   8  bytes  magic "M3DES001"
+#   1  byte   version
+#  16  bytes  MAC
+# ------------------------------------------------------------
+$script:macUuidText      = "6F4D4143-5452-4950-4C45-444553303031"
+$script:macUuidBytes     = ([Guid]::Parse($script:macUuidText)).ToByteArray()
+$script:macMagic         = [System.Text.Encoding]::ASCII.GetBytes("M3DES001")
+$script:macVersion       = [byte]1
+$script:macTrailerLength = [Int64]49
+
+function Read-EmbeddedMacTrailer {
+    param([string]$LiteralPath)
+
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::OpenRead($LiteralPath)
+
+        if ($fs.Length -lt $script:macTrailerLength) {
+            return $null
+        }
+
+        [void]$fs.Seek(-1 * $script:macTrailerLength, [System.IO.SeekOrigin]::End)
+        [byte[]]$tail = New-Object byte[] ([int]$script:macTrailerLength)
+
+        $offset = 0
+        while ($offset -lt $tail.Length) {
+            $n = $fs.Read($tail, $offset, ($tail.Length - $offset))
+            if ($n -le 0) { return $null }
+            $offset += $n
+        }
+
+        # type == "uuid"
+        if ($tail[4] -ne 0x75 -or $tail[5] -ne 0x75 -or
+            $tail[6] -ne 0x69 -or $tail[7] -ne 0x64) {
+            return $null
+        }
+
+        # user type GUID
+        for ($i = 0; $i -lt 16; $i++) {
+            if ($tail[8 + $i] -ne $script:macUuidBytes[$i]) {
+                return $null
+            }
+        }
+
+        # magic
+        for ($i = 0; $i -lt 8; $i++) {
+            if ($tail[24 + $i] -ne $script:macMagic[$i]) {
+                return $null
+            }
+        }
+
+        # version
+        if ($tail[32] -ne $script:macVersion) {
+            return $null
+        }
+
+        [byte[]]$storedMacBytes = New-Object byte[] 16
+        [Array]::Copy($tail, 33, $storedMacBytes, 0, 16)
+
+        $declaredSize = ([uint32]$tail[0] -shl 24) -bor
+                        ([uint32]$tail[1] -shl 16) -bor
+                        ([uint32]$tail[2] -shl 8)  -bor
+                        ([uint32]$tail[3])
+
+        if ($declaredSize -ne $script:macTrailerLength) {
+            return $null
+        }
+
+        return [PSCustomObject]@{
+            Offset = [Int64]($fs.Length - $script:macTrailerLength)
+            Length = [Int64]$script:macTrailerLength
+            Mac    = [BitConverter]::ToString($storedMacBytes).Replace("-", "")
+        }
+    }
+    finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+function Write-EmbeddedMacTrailer {
+    param(
+        [string]$LiteralPath,
+        [string]$MacHex
+    )
+
+    if ($MacHex -notmatch '^[0-9A-Fa-f]{32}$') {
+        throw "MAC value must contain exactly 32 hexadecimal characters."
+    }
+
+    $existing = Read-EmbeddedMacTrailer -LiteralPath $LiteralPath
+    if ($null -ne $existing) {
+        throw "An embedded MAC trailer already exists. Registration was stopped."
+    }
+
+    [byte[]]$macBytes = New-Object byte[] 16
+    for ($i = 0; $i -lt 16; $i++) {
+        $macBytes[$i] = [Convert]::ToByte($MacHex.Substring($i * 2, 2), 16)
+    }
+
+    $boxBytes = New-Object 'System.Collections.Generic.List[byte]'
+    [void]$boxBytes.AddRange((ConvertTo-BigEndianUInt32 -Value ([UInt32]$script:macTrailerLength)))
+    [void]$boxBytes.AddRange([System.Text.Encoding]::ASCII.GetBytes("uuid"))
+    [void]$boxBytes.AddRange($script:macUuidBytes)
+    [void]$boxBytes.AddRange($script:macMagic)
+    [void]$boxBytes.Add($script:macVersion)
+    [void]$boxBytes.AddRange($macBytes)
+
+    if ($boxBytes.Count -ne $script:macTrailerLength) {
+        throw "Internal MAC BOX length error."
+    }
+
+    $outStream = $null
+    try {
+        $outStream = New-Object System.IO.FileStream(
+            $LiteralPath,
+            [System.IO.FileMode]::Append,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        $outStream.Write($boxBytes.ToArray(), 0, $boxBytes.Count)
+        $outStream.Flush()
+    }
+    finally {
+        if ($null -ne $outStream) { $outStream.Dispose() }
+    }
+}
+
+# ------------------------------------------------------------
+# 4. BASE PATH / FILE INPUT
+# ------------------------------------------------------------
+$basePath = "J:\IU0728\0728\wsl-A"
+
+Write-Host "========== VIDEO FILE INPUT ==========" -ForegroundColor Cyan
+Write-Clear "Base Path : $basePath" -Color White
+
+$relativePath = Read-Host "ENTER FILE PATH (EX: audio_raw\202610__\IMG_0227.mp4)"
+
+if ([string]::IsNullOrWhiteSpace($relativePath)) {
+    Write-Clear "[ERROR] Empty file path" -Color Red
+    return
+}
+
+if ([System.IO.Path]::IsPathRooted($relativePath)) {
+    $file = $relativePath
+} else {
+    $file = Join-Path -Path $basePath -ChildPath $relativePath
+}
+
+Write-Clear "Selected File: $file" -Color Yellow
+
+if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+    Write-Clear "[ERROR] File not found: $file" -Color Red
+    return
+}
+
+$item = Get-Item -LiteralPath $file -ErrorAction Stop
+
+if ($item.Length -le 0) {
+    Write-Clear "[ERROR] Empty file" -Color Red
+    return
+}
+
+# ------------------------------------------------------------
+# 5. REPORT SETUP
+# ------------------------------------------------------------
+$output = Join-Path $item.DirectoryName "VideoAnalysis"
+New-Item -ItemType Directory -Path $output -Force | Out-Null
+$reportPath = Join-Path $output "Oo0.txt"
+
+Add-Report "VIDEO ANALYSIS REPORT"
+Add-Report "Analysis Time : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Add-Report "File          : $($item.FullName)"
+
+# ------------------------------------------------------------
+# 6. MAC MODE / KEY / REGISTRATION / VERIFICATION
+# ------------------------------------------------------------
+Show-Section "MACTripleDES MODE"
+
+Write-Clear "1. REGISTER MAC - calculate and append MAC UUID BOX" -Color White
+Write-Clear "2. VERIFY MAC   - read embedded MAC and verify"       -Color White
+Write-Clear "3. READ-ONLY    - calculate MAC only, do not modify"  -Color White
+$macMode = Read-Host "Select MAC Mode (1/2/3)"
+
+$macKeyHex     = "00112233445566778899AABBCCDDEEFF"
+$actualHash    = $null
+$expectedHash  = $null
+$keyText       = $null
+$macStatus     = "NOT VERIFIED"
+$macTrailer    = $null
+$macInputLength = [Int64]$item.Length
+
+if ($macKeyHex -notmatch '^[0-9A-Fa-f]{32}$') {
+    Write-Clear "[ERROR] MAC key must contain exactly 32 hexadecimal characters." -Color Red
+    $macStatus = "INVALID KEY"
+}
+else {
+    [byte[]]$key = New-Object byte[] 16
+    for ($i = 0; $i -lt 16; $i++) {
+        $key[$i] = [Convert]::ToByte($macKeyHex.Substring($i * 2, 2), 16)
+    }
+
+    $keyText = [BitConverter]::ToString($key).Replace("-", "")
+
+    try {
+        if ($macMode -eq "1") {
+            $existingTrailer = Read-EmbeddedMacTrailer -LiteralPath $file
+
+            if ($null -ne $existingTrailer) {
+                throw "This file already contains this analyzer's MAC UUID BOX. Registration stopped."
+            }
+
+            # Non-overwriting backup before modifying the video.
+            $backupPath = "$file.preMAC.bak"
+            if (Test-Path -LiteralPath $backupPath) {
+                $stamp      = Get-Date -Format "yyyyMMdd_HHmmss"
+                $backupPath = "$file.preMAC_$stamp.bak"
+            }
+
+            Copy-Item -LiteralPath $file -Destination $backupPath -ErrorAction Stop
+
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+                throw "Backup verification failed. Original file was not modified."
+            }
+
+            $backupItem = Get-Item -LiteralPath $backupPath
+            if ($backupItem.Length -ne $item.Length) {
+                throw "Backup size does not match original. Original file was not modified."
+            }
+
+            Write-Clear "Backup Created : $backupPath" -Color Green
+
+            $macInputLength = [Int64]$item.Length
+            $actualHash     = Get-FileMacTripleDES -LiteralPath $file -Key $key -Length $macInputLength
+
+            Write-EmbeddedMacTrailer -LiteralPath $file -MacHex $actualHash
+
+            $macTrailer = Read-EmbeddedMacTrailer -LiteralPath $file
+            if ($null -eq $macTrailer -or $macTrailer.Mac -ne $actualHash) {
+                throw "MAC trailer write verification failed. Restore from backup if required."
+            }
+
+            $expectedHash = $actualHash
+            $macStatus    = "REGISTERED"
+            Write-Clear "[REGISTERED] MACTripleDES stored inside MP4 UUID BOX." -Color Green
+            Write-Clear "MAC Value     : $actualHash" -Color Yellow
+            Write-Clear "MAC BOX Offset: $($macTrailer.Offset)" -Color White
+        }
+        elseif ($macMode -eq "2") {
+            $macTrailer = Read-EmbeddedMacTrailer -LiteralPath $file
+
+            if ($null -eq $macTrailer) {
+                $macStatus = "NO EMBEDDED MAC"
+                Write-Clear "[FAIL] Embedded MAC UUID BOX was not found." -Color Red
+            }
+            else {
+                $expectedHash   = $macTrailer.Mac
+                $macInputLength = [Int64]$macTrailer.Offset
+
+                $actualHash = Get-FileMacTripleDES `
+                    -LiteralPath $file `
+                    -Key $key `
+                    -Length $macInputLength
+
+                Write-Clear "Stored MAC    : $expectedHash" -Color White
+                Write-Clear "Actual MAC    : $actualHash"   -Color White
+                Write-Clear "MAC BOX Offset: $($macTrailer.Offset)" -Color White
+
+                if ($actualHash -eq $expectedHash) {
+                    $macStatus = "PASS"
+                    Write-Clear "[PASS] MACTripleDES MATCH" -Color Green
+                }
+                else {
+                    $macStatus = "FAIL"
+                    Write-Clear "[FAIL] MACTripleDES MISMATCH" -Color Red
+                }
+            }
+        }
+        elseif ($macMode -eq "3") {
+            $macInputLength = [Int64]$item.Length
+            $actualHash     = Get-FileMacTripleDES -LiteralPath $file -Key $key -Length $macInputLength
+            $macStatus      = "READ-ONLY"
+            Write-Clear "[READ-ONLY] MACTripleDES calculated. File not modified." -Color Green
+            Write-Clear "MAC Value     : $actualHash" -Color Yellow
+        }
+        else {
+            $macStatus = "INVALID MODE"
+            Write-Clear "[ERROR] Select 1, 2, or 3." -Color Red
+        }
+    }
+    catch {
+        $macStatus = "ERROR"
+        Write-Clear "[MAC ERROR] $($_.Exception.Message)" -Color Red
+        Add-Report "MAC ERROR: $($_.Exception.Message)"
+    }
+}
+
+Write-Clear "MAC Algorithm : MACTripleDES" -Color Cyan
+Write-Clear "MAC Key       : $keyText"      -Color Yellow
+Write-Clear "MAC Status    : $macStatus"   -Color White
+
+Add-Report "MAC Algorithm : MACTripleDES"
+Add-Report "MAC Key       : $keyText"
+Add-Report "MAC Input Length : $macInputLength"
+Add-Report "Stored MAC    : $expectedHash"
+Add-Report "Actual MAC    : $actualHash"
+Add-Report "MAC Status    : $macStatus"
+
+# Refresh item info because registration appends a UUID BOX.
+$item = Get-Item -LiteralPath $file -ErrorAction Stop
+
+# ------------------------------------------------------------
+# 7. FILE INFORMATION
+# ------------------------------------------------------------
+Show-Section "FILE INFORMATION"
+$fileSizeMB = [math]::Round($item.Length / 1000000, 2)
+
+Write-Clear "Name       : $($item.Name)"           -Color White
+Write-Clear "FullPath   : $($item.FullName)"       -Color White
+Write-Clear "Extension  : $($item.Extension)"      -Color White
+Write-Clear "Size MB    : $fileSizeMB"             -Color White
+Write-Clear "Size Bytes : $($item.Length)"         -Color White
+Write-Clear "Created    : $($item.CreationTime)"   -Color White
+Write-Clear "Modified   : $($item.LastWriteTime)"  -Color White
+if ($null -ne $actualHash) { Write-Clear "MACTripleDES: $actualHash" -Color Yellow }
+if ($null -ne $keyText)    { Write-Clear "MAC KEY    : $keyText"     -Color Yellow }
+
+# ------------------------------------------------------------
+# 8. WINDOWS MEDIA PROPERTIES
+# ------------------------------------------------------------
+Show-Section "WINDOWS MEDIA PROPERTIES"
+$shell  = $null
+$folder = $null
+$media  = $null
+
+try {
+    $shell  = New-Object -ComObject Shell.Application
+    $folder = $shell.Namespace($item.DirectoryName)
+
+    if ($null -ne $folder) {
+        $media = $folder.ParseName($item.Name)
+
+        if ($null -ne $media) {
+            for ($i = 0; $i -lt 400; $i++) {
+                $name  = $folder.GetDetailsOf($null, $i)
+                $value = $folder.GetDetailsOf($media, $i)
+
+                if (-not [string]::IsNullOrWhiteSpace($value)) {
+                    Write-Clear ("{0} : {1}" -f $name, $value) -Color White
+                }
+            }
+        }
+        else {
+            Write-Clear "[WARNING] Media properties unavailable" -Color Yellow
+        }
+    }
+    else {
+        Write-Clear "[WARNING] Windows Shell folder unavailable" -Color Yellow
+    }
+}
+catch {
+    Write-Clear "[WARNING] Shell metadata error: $($_.Exception.Message)" -Color Yellow
+}
+finally {
+    if ($null -ne $media)  { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($media) }
+    if ($null -ne $folder) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($folder) }
+    if ($null -ne $shell)  { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+}
+
+# ------------------------------------------------------------
+# 9. BUFFER TYPE SELECT
+# ------------------------------------------------------------
+Show-Section "BUFFER TYPE SELECT"
+Write-Clear "1. Calculated Buffer (1,000,000 Kbps / 6)" -Color White
+Write-Clear "2. Fixed Buffer 1 MB"                     -Color White
+Write-Clear "3. Fixed Buffer 4 MB"                     -Color White
+
+$bufferType  = Read-Host "Select Buffer Type (1/2/3)"
+$bitrateKbps = 1000000
+$bufferSize  = 0
+$typeName    = ""
+
+switch ($bufferType) {
+    "1" {
+        $bufferSize = [int](($bitrateKbps * 1000) / 6)
+        $typeName   = "Calculated Buffer"
+    }
+    "2" {
+        $bufferSize = 1MB
+        $typeName   = "Fixed 1 MB Buffer"
+    }
+    "3" {
+        $bufferSize = 4MB
+        $typeName   = "Fixed 4 MB Buffer"
+    }
+    default {
+        Write-Clear "[ERROR] Invalid Buffer Type" -Color Red
+        return
+    }
+}
+
+[byte[]]$buffer = New-Object byte[] $bufferSize
+Write-Clear "Selected Type : $typeName"                  -Color Cyan
+Write-Clear "Buffer Size   : $($buffer.Length) Bytes"    -Color Cyan
+Write-Clear "Buffer Type   : $($buffer.GetType().FullName)" -Color Cyan
+
+# ------------------------------------------------------------
+# 10. INITIALIZE ANALYSIS VARIABLES
+# ------------------------------------------------------------
+Show-Section "INITIALIZE ANALYSIS VARIABLES"
+$boxes              = [System.Collections.Specialized.OrderedDictionary]::new()
+$boxIndex           = 0
+$boxError           = $false
+$hasFtyp            = $false
+$hasMoov            = $false
+$hasMdat            = $false
+$headerLength       = 16
+$headerReadComplete = $false
+$readComplete       = $false
+$readError          = $null
+$total              = [Int64]0
+$threatCount        = "NOT CHECKED"
+$stream             = $null
+
+$customSizeCalculation = 81044
+Write-Clear "Custom Size Calculation : $customSizeCalculation" -Color Yellow
+Add-Report  "Custom Size Calculation : $customSizeCalculation"
+
+# ------------------------------------------------------------
+# 11. OPEN FILE STREAM / HEADER / BOX ANALYSIS / FULL READ
+# ------------------------------------------------------------
+try {
+    $stream = [System.IO.File]::OpenRead($file)
+
+    # ========================================================
+    # 11A. HEADER INFORMATION
+    # ========================================================
+    Show-Section "HEADER INFORMATION"
+    $stream.Position = 0
+
+    $readLength = [int][Math]::Min($headerLength, $stream.Length)
+    [byte[]]$headerBuffer = New-Object byte[] $readLength
+    $headerRead = 0
+
+    while ($headerRead -lt $readLength) {
+        $n = $stream.Read($headerBuffer, $headerRead, ($readLength - $headerRead))
+        if ($n -le 0) { break }
+        $headerRead += $n
+    }
+
+    if ($headerRead -gt 0) {
+        $hex   = [BitConverter]::ToString($headerBuffer, 0, $headerRead)
+        $ascii = [System.Text.Encoding]::ASCII.GetString($headerBuffer, 0, $headerRead)
+        $utf8  = [System.Text.Encoding]::UTF8.GetString($headerBuffer, 0, $headerRead)
+        $headerReadComplete = ($headerRead -eq $headerLength)
+
+        Write-Host ""
+        Write-Host "========== HEADER INFORMATION ==========" -ForegroundColor Cyan
+        Write-Host ("File Path        : {0}" -f $file)
+        Write-Host ("File Size        : {0:N0} Bytes" -f $stream.Length)
+        Write-Host ("Requested Length : {0} Bytes" -f $headerLength)
+        Write-Host ("Actual Read      : {0} Bytes" -f $headerRead)
+        Write-Host ("Read Complete    : {0}" -f $headerReadComplete)
+
+        Write-Host ""
+        Write-Host "========== HEADER HEX ==========" -ForegroundColor Yellow
+        Write-Host $hex
+        Write-Host ""
+        Write-Host "========== HEADER ASCII ==========" -ForegroundColor Yellow
+        Write-Host $ascii
+        Write-Host ""
+        Write-Host "========== HEADER UTF-8 ==========" -ForegroundColor Yellow
+        Write-Host $utf8
+        Write-Host ""
+        Write-Host "========== HEADER BYTE DETAILS ==========" -ForegroundColor Cyan
+
+        for ($i = 0; $i -lt $headerRead; $i++) {
+            $byteValue = [int]$headerBuffer[$i]
+            if ($byteValue -ge 32 -and $byteValue -le 126) {
+                $character = [string][char]$byteValue
+            } else {
+                $character = "."
+            }
+            Write-Host ("Offset: {0,-8} HEX: {1,-6} DEC: {2,-4} ASCII: {3}" -f `
+                $i, ("0x{0:X2}" -f $byteValue), $byteValue, $character)
+        }
+
+        Write-Host "=========================================" -ForegroundColor Cyan
+
+        Add-Report "========== HEADER INFORMATION =========="
+        Add-Report "File Path        : $file"
+        Add-Report "File Size        : $($stream.Length)"
+        Add-Report "Requested Length : $headerLength"
+        Add-Report "Actual Read      : $headerRead"
+        Add-Report "Read Complete    : $headerReadComplete"
+        Add-Report "HEADER HEX       : $hex"
+        Add-Report "HEADER ASCII     : $ascii"
+        Add-Report "HEADER UTF-8     : $utf8"
+
+        for ($i = 0; $i -lt $headerRead; $i++) {
+            $byteValue = [int]$headerBuffer[$i]
+            Add-Report ("Offset={0} HEX=0x{1:X2} DEC={2}" -f $i, $byteValue, $byteValue)
+        }
+    }
+    else {
+        $readError = "Header could not be read"
+        Write-Clear "[ERROR] $readError" -Color Red
+    }
+
+    # ========================================================
+    # 11B. MP4 CONTAINER BOX ANALYSIS
+    # ========================================================
+    Show-Section "MP4 CONTAINER BOX ANALYSIS"
+    $stream.Position = 0
+    Write-Clear "File Length  : $($stream.Length)" -Color White
+    Write-Clear "Start Offset : $($stream.Position)" -Color White
+
+    try {
+        for ([Int64]$boxLoop = 0; $stream.Position -lt $stream.Length; $boxLoop++) {
+            $boxOffset = $stream.Position
+            $remaining = $stream.Length - $boxOffset
+
+            if ($remaining -lt 8) {
+                $boxError = $true
+                Write-Clear "[WARNING] Incomplete MP4 box header at $boxOffset" -Color Yellow
+                break
+            }
+
+            # ---- 8-byte standard box header ----
+            [byte[]]$boxHeader = New-Object byte[] 8
+            $basicRead = 0
+            while ($basicRead -lt 8) {
+                $n = $stream.Read($boxHeader, $basicRead, (8 - $basicRead))
+                if ($n -le 0) { break }
+                $basicRead += $n
+            }
+
+            if ($basicRead -ne 8) {
+                $boxError = $true
+                Write-Clear "[ERROR] BOX header read failed at $boxOffset" -Color Red
+                break
+            }
+
+            # big-endian 32-bit size
+            [byte[]]$sizeBytes = @($boxHeader[3], $boxHeader[2], $boxHeader[1], $boxHeader[0])
+            [uint32]$boxSize32 = [BitConverter]::ToUInt32($sizeBytes, 0)
+
+            $boxType      = [System.Text.Encoding]::ASCII.GetString($boxHeader, 4, 4)
+            [Int64]$boxSize    = $boxSize32
+            [Int64]$headerSize = 8
+
+            if ($boxSize32 -eq 1) {
+                # ---- 64-bit extended size ----
+                if (($stream.Length - $stream.Position) -lt 8) {
+                    $boxError = $true
+                    Write-Clear "[ERROR] Incomplete extended BOX header at $boxOffset" -Color Red
+                    break
+                }
+
+                [byte[]]$extended = New-Object byte[] 8
+                $extendedRead = 0
+                while ($extendedRead -lt 8) {
+                    $n = $stream.Read($extended, $extendedRead, (8 - $extendedRead))
+                    if ($n -le 0) { break }
+                    $extendedRead += $n
+                }
+
+                if ($extendedRead -ne 8) {
+                    $boxError = $true
+                    Write-Clear "[ERROR] Extended BOX read failed at $boxOffset" -Color Red
+                    break
+                }
+
+                [Array]::Reverse($extended)
+                [UInt64]$extendedSize = [BitConverter]::ToUInt64($extended, 0)
+
+                if ($extendedSize -gt [Int64]::MaxValue) {
+                    $boxError = $true
+                    Write-Clear "[ERROR] Extended BOX size exceeds supported stream range" -Color Red
+                    break
+                }
+
+                $boxSize    = [Int64]$extendedSize
+                $headerSize = 16          # ??8 (size+type) + 8 (extended size)
+            }
+            elseif ($boxSize32 -eq 0) {
+                # size 0 ??box extends to end of file
+                $boxSize = $remaining
+            }
+
+            # ---- uuid box: skip 16-byte user type ----
+            if ($boxType -eq "uuid") {
+                if (($stream.Length - $stream.Position) -lt 16) {
+                    $boxError = $true
+                    Write-Clear "[ERROR] Incomplete UUID BOX header at $boxOffset" -Color Red
+                    break
+                }
+                $stream.Position += 16
+                $headerSize += 16         # ??16, not 124
+            }
+
+            if (($boxSize -lt $headerSize) -or ($boxSize -gt $remaining)) {
+                $boxError = $true
+                Write-Clear "[ERROR] Invalid box: $boxType at $boxOffset" -Color Red
+                Write-Clear "Declared Size : $boxSize"    -Color Yellow
+                Write-Clear "Remaining     : $remaining"  -Color Yellow
+                Write-Clear "Header Size   : $headerSize" -Color Yellow
+                break
+            }
+
+            $boxIndex++
+            $boxKey   = "BOX_$boxIndex"
+            $boxValue = [PSCustomObject]@{
+                Index      = $boxIndex
+                Type       = $boxType
+                Size       = $boxSize
+                Offset     = $boxOffset
+                HeaderSize = $headerSize
+            }
+            $boxes.Add($boxKey, $boxValue)
+
+            Write-Clear ("Box {0} : Type={1} Size={2} Offset={3}" -f `
+                $boxIndex, $boxType, $boxSize, $boxOffset) -Color White
+
+            $nextOffset = $boxOffset + $boxSize
+            if ($nextOffset -le $boxOffset) {
+                $boxError = $true
+                Write-Clear "[ERROR] BOX offset did not advance" -Color Red
+                break
+            }
+
+            $stream.Position = [Int64]$nextOffset
+        }
+    }
+    catch {
+        $boxError = $true
+        Write-Clear "[BOX ANALYSIS ERROR] $($_.Exception.Message)" -Color Red
+    }
+
+    # ========================================================
+    # BOX SUMMARY
+    # ========================================================
+    Show-Section "BOX SUMMARY"
+
+    foreach ($keyName in $boxes.Keys) {
+        $value = $boxes[$keyName]
+        Write-Clear "KEY    : $keyName"          -Color White
+        Write-Clear "TYPE   : $($value.Type)"    -Color White
+        Write-Clear "SIZE   : $($value.Size)"    -Color White
+        Write-Clear "OFFSET : $($value.Offset)"  -Color White
+    }
+
+    foreach ($keyName in $boxes.Keys) {
+        $value = $boxes[$keyName]
+        switch ($value.Type) {
+            "ftyp" { $hasFtyp = $true }
+            "moov" { $hasMoov = $true }
+            "mdat" { $hasMdat = $true }
+        }
+    }
+
+    Write-Clear "MP4 ftyp    : $hasFtyp"    -Color White
+    Write-Clear "MP4 moov    : $hasMoov"    -Color White
+    Write-Clear "MP4 mdat    : $hasMdat"    -Color White
+    Write-Clear "TOTAL BOXES : $boxIndex"   -Color White
+    Write-Clear "BOX ERROR   : $boxError"   -Color White
+
+    # ========================================================
+    # 11C. ENTIRE FILE READ TEST
+    # ========================================================
+    Show-Section "ENTIRE FILE READ TEST"
+    $stream.Position = 0
+    $total      = [Int64]0
+    $blockCount = 0
+
+    $hexBufferSize = [int][Math]::Min(
+        [Math]::Max($buffer.Length, 1),
+        1048576
+    )
+    [byte[]]$hexBuffer = New-Object byte[] $hexBufferSize
+
+    Write-Host ""
+    Write-Host "========== ENTIRE FILE HEX DUMP ==========" -ForegroundColor Cyan
+    Write-Host ("HEX Buffer Size : {0:N0} Bytes" -f $hexBufferSize)
+    Write-Host "HEX Format      : 16 Bytes Per Line"
+    Write-Host ""
+
+    Add-Report "========== ENTIRE FILE HEX DUMP =========="
+    Add-Report "HEX Buffer Size : $hexBufferSize"
+    Add-Report "HEX Format      : 16 Bytes Per Line"
+
+    for ([Int64]$readLoop = 0; $stream.Position -lt $stream.Length; $readLoop++) {
+        $remainingBytes = $stream.Length - $stream.Position
+        $requestSize    = [int][Math]::Min([Int64]$hexBuffer.Length, $remainingBytes)
+
+        if ($requestSize -le 0) { break }
+
+        $blockStartOffset = $total
+        $read = $stream.Read($hexBuffer, 0, $requestSize)
+
+        if ($read -gt 0) {
+            $blockCount++
+
+            Write-Host ""
+            Write-Host ("========== BLOCK {0} | OFFSET 0x{1:X16} ==========" -f `
+                $blockCount, $blockStartOffset) -ForegroundColor Yellow
+
+            Add-Report ("BLOCK {0} : OFFSET 0x{1:X16}" -f $blockCount, $blockStartOffset)
+
+            for ([int]$i = 0; $i -lt $read; $i += 16) {
+                $lineLength = [int][Math]::Min(16, ($read - $i))
+                $lineOffset = [Int64]($blockStartOffset + $i)
+                $hexLine    = [BitConverter]::ToString($hexBuffer, $i, $lineLength).Replace("-", " ")
+                $hexOutput  = "{0:X16}  {1}" -f $lineOffset, $hexLine
+                Write-Host $hexOutput
+            }
+
+            $total += $read
+
+            Write-Host ""
+            Write-Host ("Block {0} : {1:N0} Bytes / Total {2:N0} Bytes" -f `
+                $blockCount, $read, $total) -ForegroundColor Green
+
+            Add-Report ("Block {0} : {1} Bytes / Total {2} Bytes" -f `
+                $blockCount, $read, $total)
+        }
+        else {
+            Write-Host "[WARNING] No more data" -ForegroundColor Yellow
+            Add-Report "[WARNING] No more data"
+            break
+        }
+    }
+
+    # ========================================================
+    # 11D. FILE READ VALIDATION
+    # ========================================================
+    Show-Section "FILE READ VALIDATION"
+
+    $expectedSize  = [Int64]$item.Length
+    $actualSize    = [Int64]$total
+    $remainingSize = $expectedSize - $actualSize
+
+    Write-Host ""
+    Write-Host "========== FILE READ VALIDATION ==========" -ForegroundColor Cyan
+    Write-Host ("Expected Size   : {0:N0} Bytes" -f $expectedSize)
+    Write-Host ("Actual Read     : {0:N0} Bytes" -f $actualSize)
+    Write-Host ("Remaining       : {0:N0} Bytes" -f $remainingSize)
+    Write-Host ("Stream Position : {0:N0}" -f $stream.Position)
+    Write-Host ("Stream Length   : {0:N0}" -f $stream.Length)
+
+    $readComplete = (
+        $actualSize -eq $expectedSize -and
+        $stream.Position -eq $stream.Length
+    )
+
+    if ($readComplete) {
+        Write-Host "[SUCCESS] Entire file read successfully" -ForegroundColor Green
+    }
+    else {
+        Write-Host "[ERROR] File read incomplete" -ForegroundColor Red
+    }
+
+    Add-Report "Expected Size   : $expectedSize"
+    Add-Report "Actual Read     : $actualSize"
+    Add-Report "Remaining       : $remainingSize"
+    Add-Report "Stream Position : $($stream.Position)"
+    Add-Report "Stream Length   : $($stream.Length)"
+    Add-Report "Read Complete   : $readComplete"
+}
+catch {
+    $readError = $_.Exception.Message
+    Write-Host "[ERROR] $readError" -ForegroundColor Red
+    Add-Report "[ERROR] $readError"
+}
+finally {
+    if ($null -ne $stream) {
+        $stream.Dispose()
+        $stream = $null
+        Write-Host "[INFO] Stream Closed" -ForegroundColor Cyan
+        Add-Report "[INFO] Stream Closed"
+    }
+}
+
+# ------------------------------------------------------------
+# 12. FINAL RESULT
+# ------------------------------------------------------------
+Show-Section "FINAL RESULT"
+
+$containerPass = (
+    $hasFtyp -and
+    $hasMoov -and
+    $hasMdat -and
+    (-not $boxError)
+)
+
+Write-Clear "HEADER READ      : $headerReadComplete" -Color White
+Write-Clear "FILE READ STATUS : $readComplete"       -Color White
+Write-Clear "MP4 STRUCTURE    : $containerPass"       -Color White
+Write-Clear "TOTAL BOXES      : $boxIndex"            -Color White
+Write-Clear "BOX ERROR        : $boxError"            -Color White
+Write-Clear "MAC STATUS       : $macStatus"           -Color White
+Write-Clear "THREAT RECORDS   : $threatCount"         -Color Yellow
+
+if ($null -ne $readError) {
+    Write-Clear "READ ERROR       : $readError" -Color Red
+}
+
+Add-Report "HEADER READ      : $headerReadComplete"
+Add-Report "FILE READ STATUS : $readComplete"
+Add-Report "MP4 STRUCTURE    : $containerPass"
+Add-Report "TOTAL BOXES      : $boxIndex"
+Add-Report "BOX ERROR        : $boxError"
+Add-Report "MAC STATUS       : $macStatus"
+Add-Report "THREAT RECORDS   : $threatCount"
+
+# ------------------------------------------------------------
+# 13. SAVE REPORT
+# ------------------------------------------------------------
+Add-Report ""
+Add-Report "========== ANALYSIS COMPLETED =========="
+Add-Report "Analysis Time : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Add-Report "File          : $($item.FullName)"
+
+$script:report | Set-Content -LiteralPath $reportPath -Encoding UTF8
+
+Write-Clear "========== COMPLETE ==========" -Color Green
+Write-Clear "Report : $reportPath" -Color Cyan
+Write-Clear "NOTE: File read success does not prove video decoding success." -Color Yellow
+Write-Clear "NOTE: MP4 box checks do not verify every internal video frame." -Color Yellow
+Write-Clear "NOTE: THREAT RECORDS was not checked by this script." -Color Yellow
+Write-Clear "NOTE: MACTripleDES is legacy; protect the key and keep the backup." -Color Yellow

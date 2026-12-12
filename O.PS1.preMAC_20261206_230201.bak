@@ -1,0 +1,861 @@
+# powershell.EXE
+# ============================================================
+# POWERSHELL 5.1
+# MULTI TEXT TEMPLATE AUTO-UPDATE SYSTEM
+#
+# SOURCE:
+# 006.TXT NOVEL
+# 007.TXT ESSAY
+# 008.TXT REVIEW
+# 009.TXT POEM
+#
+# TEMPLATE:
+# OAD0004_TEMPLATES.txt
+#
+# BACKUP:
+# OAD0004_TEMPLATES_BACKUP_yyyyMMdd_HHmmss.txt
+#
+# BASE:
+# OAD0004_TEMPLATES_BASE.txt
+#
+# OUTPUT:
+# 5000 UNIQUE SENTENCES
+# SINGLE TXT FILE
+#
+# NO FULL SENTENCE STRUCTURE PARSER
+# RULE-BASED VALUE REPLACEMENT ONLY
+# ============================================================
+
+$ErrorActionPreference = "Stop"
+
+# ------------------------------------------------------------
+# 1. PATH SETTINGS
+# ------------------------------------------------------------
+
+$BasePath = "K:\IU0728\0728\wsl-A\text_raw"
+
+$IUFile         = Join-Path $BasePath "OAA0001_IU.txt"
+$TransportFile  = Join-Path $BasePath "OAB0002_TRANSPORT.txt"
+$MovementFile   = Join-Path $BasePath "OAC0003_MOVEMENT.txt"
+$TemplateFile   = Join-Path $BasePath "OAD0004_TEMPLATES.txt"
+$BaseTemplateFile = Join-Path $BasePath "OAD0004_TEMPLATES_BASE.txt"
+$AtmosphereFile = Join-Path $BasePath "OAE0005_ATMOSPHERE.txt"
+
+$TextFiles = @(
+    [PSCustomObject]@{
+        Code = "006"
+        Name = "NOVEL"
+        Path = Join-Path $BasePath "006.TXT"
+    },
+    [PSCustomObject]@{
+        Code = "007"
+        Name = "ESSAY"
+        Path = Join-Path $BasePath "007.TXT"
+    },
+    [PSCustomObject]@{
+        Code = "008"
+        Name = "REVIEW"
+        Path = Join-Path $BasePath "008.TXT"
+    },
+    [PSCustomObject]@{
+        Code = "009"
+        Name = "POEM"
+        Path = Join-Path $BasePath "009.TXT"
+    }
+)
+
+$OutputPath = Join-Path $BasePath "OUT"
+$PunctuationPath = Join-Path $OutputPath "PUNCTUATION"
+$BackupPath = Join-Path $OutputPath "TEMPLATE_BACKUPS"
+
+$null = New-Item -ItemType Directory -Path $OutputPath -Force
+$null = New-Item -ItemType Directory -Path $PunctuationPath -Force
+$null = New-Item -ItemType Directory -Path $BackupPath -Force
+
+$UTF8 = New-Object System.Text.UTF8Encoding($false)
+$script:Random = New-Object System.Random
+
+# ------------------------------------------------------------
+# 2. CHECK REQUIRED FILES
+# ------------------------------------------------------------
+
+$RequiredFiles = @(
+    $IUFile
+    $TransportFile
+    $MovementFile
+    $AtmosphereFile
+    $TemplateFile
+)
+
+foreach ($TextFile in $TextFiles) {
+    $RequiredFiles += $TextFile.Path
+}
+
+foreach ($Path in $RequiredFiles) {
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "REQUIRED FILE NOT FOUND: $Path"
+    }
+}
+
+# ------------------------------------------------------------
+# 3. READ WORD LIST
+# ------------------------------------------------------------
+
+function Read-WordList {
+
+    param([string]$Path)
+
+    $RawText = [System.IO.File]::ReadAllText($Path, $UTF8)
+
+    $Items = @(
+        $RawText -split '[,;]|\r\n|\n|\r' |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne "" } |
+        Select-Object -Unique
+    )
+
+    return $Items
+}
+
+# ------------------------------------------------------------
+# 4. READ LINE LIST
+# ------------------------------------------------------------
+
+function Read-LineList {
+
+    param([string]$Path)
+
+    $Items = @(
+        [System.IO.File]::ReadAllLines($Path, $UTF8) |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne "" } |
+        Select-Object -Unique
+    )
+
+    return $Items
+}
+
+# ------------------------------------------------------------
+# 5. LOAD VALUE ARRAYS
+# ------------------------------------------------------------
+
+$IUWords = @(Read-WordList $IUFile)
+$TransportWords = @(Read-WordList $TransportFile)
+$MovementWords = @(Read-WordList $MovementFile)
+$AtmosphereWords = @(Read-WordList $AtmosphereFile)
+
+Write-Host ""
+Write-Host "========== ARRAY DIAGNOSTIC ==========" -ForegroundColor Cyan
+Write-Host "IU WORDS        : $($IUWords.Count)"
+Write-Host "TRANSPORT       : $($TransportWords.Count)"
+Write-Host "MOVEMENT        : $($MovementWords.Count)"
+Write-Host "ATMOSPHERE      : $($AtmosphereWords.Count)"
+Write-Host "======================================"
+
+if (
+    $IUWords.Count -eq 0 -or
+    $TransportWords.Count -eq 0 -or
+    $MovementWords.Count -eq 0 -or
+    $AtmosphereWords.Count -eq 0
+) {
+    throw "ONE OR MORE VALUE ARRAYS ARE EMPTY."
+}
+
+# ------------------------------------------------------------
+# 6. INITIAL TEMPLATE BACKUP
+# ------------------------------------------------------------
+
+# Preserve the original template file only once.
+# Future executions always use this BASE file.
+
+if (-not (Test-Path -LiteralPath $BaseTemplateFile)) {
+
+    Copy-Item `
+        -LiteralPath $TemplateFile `
+        -Destination $BaseTemplateFile
+
+    Write-Host ""
+    Write-Host "BASE TEMPLATE CREATED." -ForegroundColor Green
+}
+
+# Backup current template before updating it.
+
+$BackupTime = Get-Date -Format "yyyyMMdd_HHmmss"
+
+$TemplateBackupFile = Join-Path `
+    $BackupPath `
+    "OAD0004_TEMPLATES_BACKUP_$BackupTime.txt"
+
+Copy-Item `
+    -LiteralPath $TemplateFile `
+    -Destination $TemplateBackupFile `
+    -Force
+
+Write-Host ""
+Write-Host "TEMPLATE BACKUP:"
+Write-Host $TemplateBackupFile -ForegroundColor Yellow
+
+# ------------------------------------------------------------
+# 7. LOAD ORIGINAL BASE TEMPLATES
+# ------------------------------------------------------------
+
+$BaseTemplates = @(
+    Read-LineList $BaseTemplateFile
+)
+
+if ($BaseTemplates.Count -eq 0) {
+    throw "BASE TEMPLATE FILE IS EMPTY."
+}
+
+Write-Host ""
+Write-Host "BASE TEMPLATES : $($BaseTemplates.Count)" -ForegroundColor Cyan
+
+# ------------------------------------------------------------
+# 8. RULE-BASED VALUE REPLACEMENT
+# ------------------------------------------------------------
+
+function ConvertTo-ValueTemplate {
+
+    param([string]$Sentence)
+
+    if ([string]::IsNullOrWhiteSpace($Sentence)) {
+        return $null
+    }
+
+    $Text = $Sentence.Trim()
+
+    # Remove leading list numbering.
+    $Text = $Text -replace '^\s*[\[\(]?\d+[\]\)\.\-]\s*', ''
+
+    # PERSON / IU VALUE -> {0}
+    $PersonPatterns = @(
+        '아이유는|아이유가|아이유를|아이유의'
+        '그녀는|그녀가|그녀를|그녀의'
+        '그는|그가|그를|그의'
+        '남자는|남자가|남자를|남자의'
+        '여자는|여자가|여자를|여자의'
+        '소년은|소년이|소년을'
+        '소녀는|소녀가|소녀를'
+        '형사는|형사가|형사를'
+        '수사관은|수사관이|수사관을'
+        '인물은|인물이|인물을'
+    )
+
+    foreach ($Pattern in $PersonPatterns) {
+        $Text = [regex]::Replace($Text, $Pattern, '{0}')
+    }
+
+    # TRANSPORT / LOCATION VALUE -> {1}
+    $TransportPattern = @(
+        '지하철역|지하철|전철|열차|기차|버스|택시|'
+        + '승강장|정류장|기차역|철도|선로|'
+        + '오류동역|인천역|서울역|역사|'
+        + '도로|고속도로|육교|터널'
+    ) -join ''
+
+    $Text = [regex]::Replace(
+        $Text,
+        $TransportPattern,
+        '{1}'
+    )
+
+    # MOVEMENT / ACTION VALUE -> {2}
+    $MovementPattern = @(
+        '걸어갔다|걸어갔|걸어가|'
+        + '다가갔다|다가갔|다가가|'
+        + '돌아갔다|돌아갔|돌아가|'
+        + '지나갔다|지나갔|지나가|'
+        + '이동했다|이동하였|이동하|'
+        + '출발했다|출발하였|출발하|'
+        + '도착했다|도착하였|도착하|'
+        + '향했다|향하였|향하|'
+        + '멈추었다|멈췄다|멈추|'
+        + '돌아섰다|돌아서|'
+        + '열었다|닫았다|'
+        + '바라보았다|살펴보았다|확인했다|'
+        + '기다렸다|떠났다|떠올렸다'
+    ) -join ''
+
+    $Text = [regex]::Replace(
+        $Text,
+        $MovementPattern,
+        '{2}'
+    )
+
+    # ATMOSPHERE / MOOD VALUE -> {3}
+    $AtmospherePattern = @(
+        '어두운|밝은|고요한|조용한|'
+        + '차가운|따뜻한|쓸쓸한|외로운|'
+        + '불안한|긴장된|낯선|희미한|'
+        + '평온한|무거운|차분한|'
+        + '어둡게|밝게|조용히|천천히|'
+        + '급하게|조심스럽게|희미하게'
+    ) -join ''
+
+    $Text = [regex]::Replace(
+        $Text,
+        $AtmospherePattern,
+        '{3}'
+    )
+
+    # Normalize spaces.
+    $Text = $Text -replace '\s+', ' '
+    $Text = $Text.Trim()
+
+    # Keep only sentences where at least one value was replaced.
+    if ($Text -notmatch '\{[0-3]\}') {
+        return $null
+    }
+
+    # Remove final punctuation for consistent generation.
+    $Text = $Text -replace '[.!?。！？]+$', ''
+
+    if ($Text.Length -lt 5) {
+        return $null
+    }
+
+    return $Text
+}
+
+# ------------------------------------------------------------
+# 9. ANALYZE SOURCE TEXT FILES
+# ------------------------------------------------------------
+
+function Analyze-TextFile {
+
+    param(
+        [string]$FileCode,
+        [string]$FileName,
+        [string]$FilePath
+    )
+
+    Write-Host ""
+    Write-Host "============================================" -ForegroundColor Cyan
+    Write-Host "ANALYZING $FileCode : $FileName" -ForegroundColor Cyan
+    Write-Host "============================================"
+
+    $Text = [System.IO.File]::ReadAllText($FilePath, $UTF8)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+
+        Write-Warning "$FileCode.TXT IS EMPTY."
+
+        return [PSCustomObject]@{
+            Code = $FileCode
+            Name = $FileName
+            Sentences = @()
+            Converted = @()
+            Total = 0
+            Period = 0
+            Quotation = 0
+            Comma = 0
+            Hyphen = 0
+            Unclassified = 0
+        }
+    }
+
+    # Split on sentence-ending punctuation followed by whitespace,
+    # or on line breaks.
+    $SentencePattern = '(?<=[.!?。！？])\s+|\r\n|\n|\r'
+
+    $Sentences = @(
+        [regex]::Split($Text, $SentencePattern) |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_.Length -ge 1 }
+    )
+
+    $PeriodSentences = @()
+    $QuotationSentences = @()
+    $CommaSentences = @()
+    $HyphenSentences = @()
+    $UnclassifiedSentences = @()
+
+    $ConvertedTemplates = @()
+
+    foreach ($Sentence in $Sentences) {
+
+        $Matched = $false
+
+        if ($Sentence -match '[.!?。！？]') {
+            $PeriodSentences += $Sentence
+            $Matched = $true
+        }
+
+        if ($Sentence -match '["''“”‘’]') {
+            $QuotationSentences += $Sentence
+            $Matched = $true
+        }
+
+        if ($Sentence -match '[,，]') {
+            $CommaSentences += $Sentence
+            $Matched = $true
+        }
+
+        if ($Sentence -match '[-‐‒–—－]') {
+            $HyphenSentences += $Sentence
+            $Matched = $true
+        }
+
+        if (-not $Matched) {
+            $UnclassifiedSentences += $Sentence
+        }
+
+        # Convert original sentence into a value template.
+        $Converted = ConvertTo-ValueTemplate $Sentence
+
+        if (-not [string]::IsNullOrWhiteSpace($Converted)) {
+            $ConvertedTemplates += $Converted
+        }
+    }
+
+    # --------------------------------------------------------
+    # SAVE ANALYSIS FILES
+    # --------------------------------------------------------
+
+    $CurrentOutput = Join-Path $PunctuationPath $FileCode
+
+    $null = New-Item `
+        -ItemType Directory `
+        -Path $CurrentOutput `
+        -Force
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "ALL_SENTENCES.txt"),
+        [string[]]$Sentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "PERIOD.txt"),
+        [string[]]$PeriodSentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "QUOTATION.txt"),
+        [string[]]$QuotationSentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "COMMA.txt"),
+        [string[]]$CommaSentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "HYPHEN.txt"),
+        [string[]]$HyphenSentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "UNCLASSIFIED.txt"),
+        [string[]]$UnclassifiedSentences,
+        $UTF8
+    )
+
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $CurrentOutput "CONVERTED_TEMPLATES.txt"),
+        [string[]]$ConvertedTemplates,
+        $UTF8
+    )
+
+    Write-Host ""
+    Write-Host "SOURCE       : $FileCode.TXT"
+    Write-Host "TOTAL        : $($Sentences.Count)"
+    Write-Host "PERIOD       : $($PeriodSentences.Count)"
+    Write-Host "QUOTATION    : $($QuotationSentences.Count)"
+    Write-Host "COMMA        : $($CommaSentences.Count)"
+    Write-Host "HYPHEN       : $($HyphenSentences.Count)"
+    Write-Host "UNCLASSIFIED : $($UnclassifiedSentences.Count)"
+    Write-Host "CONVERTED    : $($ConvertedTemplates.Count)"
+
+    return [PSCustomObject]@{
+        Code = $FileCode
+        Name = $FileName
+        Sentences = $Sentences
+        Converted = $ConvertedTemplates
+        Total = $Sentences.Count
+        Period = $PeriodSentences.Count
+        Quotation = $QuotationSentences.Count
+        Comma = $CommaSentences.Count
+        Hyphen = $HyphenSentences.Count
+        Unclassified = $UnclassifiedSentences.Count
+    }
+}
+
+# ------------------------------------------------------------
+# 10. PROCESS 006 / 007 / 008 / 009
+# ------------------------------------------------------------
+
+$AnalysisResults = @()
+$AllConvertedTemplates = @()
+
+foreach ($TextFile in $TextFiles) {
+
+    $Result = Analyze-TextFile `
+        -FileCode $TextFile.Code `
+        -FileName $TextFile.Name `
+        -FilePath $TextFile.Path
+
+    $AnalysisResults += $Result
+
+    $AllConvertedTemplates += $Result.Converted
+}
+
+# ------------------------------------------------------------
+# 11. MERGE BASE + CONVERTED TEMPLATES
+# ------------------------------------------------------------
+
+$MergedTemplates = @(
+    $BaseTemplates
+    $AllConvertedTemplates
+)
+
+$MergedTemplates = @(
+    $MergedTemplates |
+    ForEach-Object { $_.Trim() } |
+    Where-Object {
+        $_ -ne "" -and
+        $_ -match '\{[0-3]\}'
+    } |
+    Select-Object -Unique
+)
+
+if ($MergedTemplates.Count -eq 0) {
+    throw "NO VALID TEMPLATES AFTER MERGING."
+}
+
+# ------------------------------------------------------------
+# 12. UPDATE OAD0004_TEMPLATES.TXT
+# ------------------------------------------------------------
+
+[System.IO.File]::WriteAllLines(
+    $TemplateFile,
+    [string[]]$MergedTemplates,
+    $UTF8
+)
+
+Write-Host ""
+Write-Host "============================================" -ForegroundColor Green
+Write-Host "TEMPLATE FILE UPDATED" -ForegroundColor Green
+Write-Host "============================================"
+
+Write-Host "BASE TEMPLATES       : $($BaseTemplates.Count)"
+Write-Host "CONVERTED TEMPLATES  : $($AllConvertedTemplates.Count)"
+Write-Host "UNIQUE TEMPLATES     : $($MergedTemplates.Count)"
+Write-Host "UPDATED FILE         : $TemplateFile"
+
+# ------------------------------------------------------------
+# 13. RELOAD UPDATED TEMPLATE FILE
+# ------------------------------------------------------------
+
+$AllTemplates = @(
+    Read-LineList $TemplateFile |
+    Where-Object {
+        $_ -match '\{[0-3]\}'
+    } |
+    Select-Object -Unique
+)
+
+if ($AllTemplates.Count -eq 0) {
+    throw "UPDATED TEMPLATE FILE HAS NO USABLE TEMPLATES."
+}
+
+# ------------------------------------------------------------
+# 14. RANDOM ITEM
+# ------------------------------------------------------------
+
+function Get-RandomItem {
+
+    param([object[]]$Items)
+
+    if ($null -eq $Items -or $Items.Count -eq 0) {
+        return ""
+    }
+
+    return $Items[$script:Random.Next(0, $Items.Count)]
+}
+
+# ------------------------------------------------------------
+# 15. GENERATE SENTENCE
+# ------------------------------------------------------------
+
+function New-FictionSentence {
+
+    param(
+        [string[]]$TemplateList,
+        [string[]]$IUList,
+        [string[]]$TransportList,
+        [string[]]$MovementList,
+        [string[]]$AtmosphereList
+    )
+
+    $Template = Get-RandomItem $TemplateList
+
+    $IU = Get-RandomItem $IUList
+    $Transport = Get-RandomItem $TransportList
+    $Movement = Get-RandomItem $MovementList
+    $Atmosphere = Get-RandomItem $AtmosphereList
+
+    $Sentence = $Template
+
+    $Sentence = $Sentence.Replace("{0}", $IU)
+    $Sentence = $Sentence.Replace("{1}", $Transport)
+    $Sentence = $Sentence.Replace("{2}", $Movement)
+    $Sentence = $Sentence.Replace("{3}", $Atmosphere)
+
+    if ($Sentence -match '\{\d+\}') {
+        return $null
+    }
+
+    $Sentence = $Sentence.Trim()
+    $Sentence = $Sentence -replace '\s+', ' '
+    $Sentence = $Sentence -replace '[.!?。！？]+$', ''
+
+    if ([string]::IsNullOrWhiteSpace($Sentence)) {
+        return $null
+    }
+
+    return $Sentence + "."
+}
+
+# ------------------------------------------------------------
+# 16. GENERATION SETTINGS
+# ------------------------------------------------------------
+
+$OutputCount = 5000
+$MaxAttempts = 1000000
+
+# ------------------------------------------------------------
+# 17. GENERATE UNIQUE SENTENCES
+# ------------------------------------------------------------
+
+$UniqueSentences = New-Object 'System.Collections.Generic.HashSet[string]'
+
+$Attempts = 0
+
+while (
+    $UniqueSentences.Count -lt $OutputCount -and
+    $Attempts -lt $MaxAttempts
+) {
+
+    $Attempts++
+
+    $Sentence = New-FictionSentence `
+        -TemplateList $AllTemplates `
+        -IUList $IUWords `
+        -TransportList $TransportWords `
+        -MovementList $MovementWords `
+        -AtmosphereList $AtmosphereWords
+
+    if (-not [string]::IsNullOrWhiteSpace($Sentence)) {
+        [void]$UniqueSentences.Add($Sentence)
+    }
+
+    if ($Attempts % 10000 -eq 0) {
+
+        $Percent = [math]::Min(
+            100,
+            ($UniqueSentences.Count / $OutputCount) * 100
+        )
+
+        Write-Progress `
+            -Activity "Generating unique sentences" `
+            -Status "$($UniqueSentences.Count) / $OutputCount" `
+            -PercentComplete $Percent
+    }
+}
+
+Write-Progress -Activity "Generating unique sentences" -Completed
+
+# ------------------------------------------------------------
+# 18. VERIFY GENERATED SENTENCES
+# ------------------------------------------------------------
+
+$FinalSentences = @($UniqueSentences)
+
+if ($FinalSentences.Count -eq 0) {
+    throw "NO SENTENCES GENERATED."
+}
+
+# ------------------------------------------------------------
+# 19. SAVE SINGLE OUTPUT FILE
+# ------------------------------------------------------------
+
+$SingleOutputFile = Join-Path $OutputPath "O_OUT_5000.txt"
+
+if (Test-Path -LiteralPath $SingleOutputFile) {
+
+    $TimeTag = Get-Date -Format "yyyyMMdd_HHmmss"
+
+    $SingleOutputFile = Join-Path `
+        $OutputPath `
+        "O_OUT_5000_$TimeTag.txt"
+}
+
+$OutputLines = New-Object 'System.Collections.Generic.List[string]'
+
+$Index = 1
+
+foreach ($Sentence in $FinalSentences) {
+
+    $OutputLines.Add(
+        ("[{0:D4}] {1}" -f $Index, $Sentence)
+    )
+
+    $Index++
+}
+
+[System.IO.File]::WriteAllLines(
+    $SingleOutputFile,
+    $OutputLines.ToArray(),
+    $UTF8
+)
+
+# ------------------------------------------------------------
+# 20. SAVE ANALYSIS REPORT
+# ------------------------------------------------------------
+
+$AnalysisReportPath = Join-Path `
+    $PunctuationPath `
+    "ALL_ANALYSIS_REPORT.txt"
+
+$AnalysisReport = New-Object 'System.Collections.Generic.List[string]'
+
+$AnalysisReport.Add("MULTI TEXT ANALYSIS REPORT")
+$AnalysisReport.Add("==========================")
+$AnalysisReport.Add("")
+
+foreach ($Result in $AnalysisResults) {
+
+    $AnalysisReport.Add("SOURCE : $($Result.Code).TXT")
+    $AnalysisReport.Add("TYPE   : $($Result.Name)")
+    $AnalysisReport.Add("TOTAL  : $($Result.Total)")
+    $AnalysisReport.Add("PERIOD : $($Result.Period)")
+    $AnalysisReport.Add("QUOTE  : $($Result.Quotation)")
+    $AnalysisReport.Add("COMMA  : $($Result.Comma)")
+    $AnalysisReport.Add("HYPHEN : $($Result.Hyphen)")
+    $AnalysisReport.Add("OTHER  : $($Result.Unclassified)")
+    $AnalysisReport.Add("CONVERTED TEMPLATES : $($Result.Converted.Count)")
+    $AnalysisReport.Add("----------------------------------------")
+}
+
+[System.IO.File]::WriteAllLines(
+    $AnalysisReportPath,
+    $AnalysisReport.ToArray(),
+    $UTF8
+)
+
+# ------------------------------------------------------------
+# 21. GENERATION REPORT
+# ------------------------------------------------------------
+
+$ReportPath = Join-Path $OutputPath "GENERATION_REPORT.txt"
+
+$Report = New-Object 'System.Collections.Generic.List[string]'
+
+$Report.Add("GENERATION REPORT")
+$Report.Add("=================")
+$Report.Add("")
+$Report.Add("SOURCE FILES          : 006.TXT / 007.TXT / 008.TXT / 009.TXT")
+$Report.Add("BASE TEMPLATE         : $BaseTemplateFile")
+$Report.Add("UPDATED TEMPLATE      : $TemplateFile")
+$Report.Add("TEMPLATE BACKUP       : $TemplateBackupFile")
+$Report.Add("BASE TEMPLATE COUNT   : $($BaseTemplates.Count)")
+$Report.Add("CONVERTED COUNT       : $($AllConvertedTemplates.Count)")
+$Report.Add("MERGED TEMPLATE COUNT : $($AllTemplates.Count)")
+$Report.Add("STRUCTURE PARSER      : DISABLED")
+$Report.Add("VALUE REPLACEMENT     : ENABLED")
+$Report.Add("GENERATED SENTENCES   : $($FinalSentences.Count)")
+$Report.Add("ATTEMPTS              : $Attempts")
+$Report.Add("REQUIRED SENTENCES    : $OutputCount")
+$Report.Add("OUTPUT FILE           : $SingleOutputFile")
+
+[System.IO.File]::WriteAllLines(
+    $ReportPath,
+    $Report.ToArray(),
+    $UTF8
+)
+
+# ------------------------------------------------------------
+# 22. FINAL VALIDATION
+# ------------------------------------------------------------
+
+$SavedLines = [System.IO.File]::ReadAllLines(
+    $SingleOutputFile,
+    $UTF8
+)
+
+$SavedSentenceCount = $SavedLines.Count
+
+$UniqueSavedLines = @(
+    $SavedLines | Select-Object -Unique
+)
+
+$DuplicateCount = $SavedLines.Count - $UniqueSavedLines.Count
+
+# ------------------------------------------------------------
+# 23. FINAL DISPLAY
+# ------------------------------------------------------------
+
+Write-Host ""
+Write-Host "============================================" -ForegroundColor Green
+Write-Host "FULL PROCESS COMPLETED" -ForegroundColor Green
+Write-Host "============================================"
+
+Write-Host ""
+Write-Host "[SOURCE ANALYSIS]" -ForegroundColor Cyan
+
+foreach ($Result in $AnalysisResults) {
+
+    Write-Host "$($Result.Code).TXT - $($Result.Name)"
+    Write-Host "  SENTENCES  : $($Result.Total)"
+    Write-Host "  CONVERTED  : $($Result.Converted.Count)"
+}
+
+Write-Host ""
+Write-Host "[TEMPLATE UPDATE]" -ForegroundColor Cyan
+
+Write-Host "BASE COUNT      : $($BaseTemplates.Count)"
+Write-Host "NEW COUNT       : $($AllConvertedTemplates.Count)"
+Write-Host "FINAL COUNT     : $($AllTemplates.Count)"
+Write-Host "BACKUP FILE     : $TemplateBackupFile"
+Write-Host "UPDATED FILE    : $TemplateFile"
+
+Write-Host ""
+Write-Host "[GENERATION]" -ForegroundColor Cyan
+
+Write-Host "GENERATED       : $SavedSentenceCount"
+Write-Host "UNIQUE          : $($UniqueSavedLines.Count)"
+Write-Host "DUPLICATES      : $DuplicateCount"
+Write-Host "ATTEMPTS        : $Attempts"
+
+Write-Host ""
+Write-Host "[OUTPUT]" -ForegroundColor Cyan
+
+Write-Host "SENTENCES:"
+Write-Host $SingleOutputFile -ForegroundColor Yellow
+
+Write-Host ""
+Write-Host "ANALYSIS:"
+Write-Host $PunctuationPath -ForegroundColor Yellow
+
+Write-Host ""
+Write-Host "REPORT:"
+Write-Host $ReportPath -ForegroundColor Yellow
+
+Write-Host ""
+Write-Host "============================================"
+
+if ($SavedSentenceCount -lt $OutputCount) {
+
+    Write-Warning "5000 UNIQUE SENTENCES WERE NOT REACHED."
+}
+else {
+
+    Write-Host "5000 UNIQUE SENTENCES SAVED." -ForegroundColor Green
+}
+   )uuidCAMoRTPILEDES001M3DES001ܶ�~+Y/�
